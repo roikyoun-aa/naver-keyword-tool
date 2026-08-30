@@ -4,132 +4,250 @@ import hashlib
 import hmac
 import base64
 import requests
-import json
 import pandas as pd
-import datetime
-from tqdm import tqdm
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 
 # ==========================================
-# 1. API 설정 (st.secrets 사용 권장)
+# 1. API 설정
 # ==========================================
-
 AD_CUSTOMER_ID = st.secrets["AD_CUSTOMER_ID"]
 AD_ACCESS_LICENSE = st.secrets["AD_ACCESS_LICENSE"]
 AD_SECRET_KEY = st.secrets["AD_SECRET_KEY"]
 SEARCH_CLIENT_ID = st.secrets["SEARCH_CLIENT_ID"]
 SEARCH_CLIENT_SECRET = st.secrets["SEARCH_CLIENT_SECRET"]
 
-# ==========================================
-# 2. 기능 함수 정의 (기존 로직 유지)
-# ==========================================
 
-def get_naver_autocomplete_keywords(keyword):
-    url = f"https://ac.search.naver.com/nx/ac?q={keyword}&con=1&frm=nv&ans=2&r_format=json&r_enc=UTF-8&st=100"
+# ==========================================
+# 2. 기능 함수
+# ==========================================
+def get_autocomplete(keyword):
+    url = "https://ac.search.naver.com/nx/ac"
+    params = {"q": keyword, "con": 1, "frm": "nv", "ans": 2,
+              "r_format": "json", "r_enc": "UTF-8", "st": 100}
     try:
-        res = requests.get(url, timeout=5)
-        items = res.json().get('items')
-        if items: return [item[0] for item in items[0]]
-        return []
-    except: return []
+        res = requests.get(url, params=params, timeout=5)
+        items = res.json().get("items")
+        if items:
+            return [i[0] for i in items[0]]
+    except Exception:
+        pass
+    return []
+
 
 def get_ad_header(method, uri):
     timestamp = str(int(time.time() * 1000))
     message = f"{timestamp}.{method}.{uri}"
-    hash = hmac.new(AD_SECRET_KEY.encode('utf-8'), message.encode('utf-8'), hashlib.sha256).digest()
-    signature = base64.b64encode(hash).decode('utf-8')
-    return {'Content-Type': 'application/json; charset=UTF-8', 'X-Timestamp': timestamp, 'X-API-KEY': AD_ACCESS_LICENSE, 'X-Customer': str(AD_CUSTOMER_ID), 'X-Signature': signature}
+    digest = hmac.new(AD_SECRET_KEY.encode(), message.encode(), hashlib.sha256).digest()
+    return {
+        "Content-Type": "application/json; charset=UTF-8",
+        "X-Timestamp": timestamp,
+        "X-API-KEY": AD_ACCESS_LICENSE,
+        "X-Customer": str(AD_CUSTOMER_ID),
+        "X-Signature": base64.b64encode(digest).decode(),
+    }
 
-def fetch_extended_naver_stats(keywords):
-    BASE_URL = 'https://api.searchad.naver.com'
-    uri = "/keywordstool"
-    extended_data = {}
-    unique_kws = list(set([k.replace(" ", "") for k in keywords if k]))
-    
-    # 웹 UI를 위한 프로그레스 바 생성
-    progress_bar = st.progress(0)
-    for i in range(0, len(unique_kws), 5):
-        chunk = unique_kws[i:i+5]
-        params = {'hintKeywords': ",".join(chunk), 'showDetail': '1'}
-        headers = get_ad_header('GET', uri)
+
+def to_int(v):
+    if isinstance(v, str) and "<" in v:
+        return 5
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return 0
+
+
+def fetch_volumes(keywords, progress=None):
+    BASE, URI = "https://api.searchad.naver.com", "/keywordstool"
+    result, failed = {}, 0
+    uniq = list({k.replace(" ", "") for k in keywords if k})
+
+    for i in range(0, len(uniq), 5):
+        chunk = uniq[i:i + 5]
         try:
-            res = requests.get(BASE_URL + uri, params=params, headers=headers, timeout=10)
+            res = requests.get(
+                BASE + URI,
+                params={"hintKeywords": ",".join(chunk), "showDetail": "1"},
+                headers=get_ad_header("GET", URI),
+                timeout=10,
+            )
             if res.status_code == 200:
-                for item in res.json().get('keywordList', []):
-                    kw = item['relKeyword']
-                    pc = 5 if item.get('monthlyPcQcCnt') == '< 10' else int(item.get('monthlyPcQcCnt', 0))
-                    mo = 5 if item.get('monthlyMobileQcCnt') == '< 10' else int(item.get('monthlyMobileQcCnt', 0))
-                    extended_data[kw] = pc + mo
-            time.sleep(0.1)
-        except: continue
-        progress_bar.progress((i + 5) / len(unique_kws) if (i + 5) < len(unique_kws) else 1.0)
-    return extended_data
+                for item in res.json().get("keywordList", []):
+                    result[item["relKeyword"]] = (
+                        to_int(item.get("monthlyPcQcCnt")) + to_int(item.get("monthlyMobileQcCnt"))
+                    )
+            else:
+                failed += 1
+        except Exception:
+            failed += 1
+        time.sleep(0.12)
+        if progress:
+            progress(min(1.0, (i + 5) / max(1, len(uniq))))
+    return result, failed
+
 
 def get_blog_count(keyword):
     url = "https://openapi.naver.com/v1/search/blog.json"
-    headers = {"X-Naver-Client-Id": SEARCH_CLIENT_ID, "X-Naver-Client-Secret": SEARCH_CLIENT_SECRET}
-    params = {"query": keyword, "display": 1}
+    headers = {"X-Naver-Client-Id": SEARCH_CLIENT_ID,
+               "X-Naver-Client-Secret": SEARCH_CLIENT_SECRET}
     try:
-        res = requests.get(url, headers=headers, params=params, timeout=5)
-        return res.json().get('total', 0)
-    except: return 0
+        res = requests.get(url, headers=headers,
+                           params={"query": keyword, "display": 1}, timeout=5)
+        return res.json().get("total", 0)
+    except Exception:
+        return 0
+
+
+def grade(ratio, vol):
+    if vol < 100:
+        return "검색량 부족"
+    if ratio < 1:
+        return "황금"
+    if ratio < 5:
+        return "좋음"
+    if ratio < 20:
+        return "보통"
+    return "포화"
+
+
+def parse_seeds(text):
+    """줄바꿈, 쉼표, 목록 기호가 섞여 있어도 키워드만 뽑아냅니다"""
+    raw = text.replace(",", "\n").replace("\t", "\n").split("\n")
+    seeds, seen = [], set()
+    for s in raw:
+        s = " ".join(s.split())
+        s = s.lstrip("-•*0123456789. ").strip()
+        if s and s not in seen:
+            seen.add(s)
+            seeds.append(s)
+    return seeds
+
 
 # ==========================================
-# 3. Streamlit 웹 화면 구성
+# 3. 분석 실행 (두 모드가 함께 씁니다)
 # ==========================================
+def run_analysis(seeds, use_ac, min_vol, max_kw, pin_first=False):
+    origin = {s: s for s in seeds}
 
+    if use_ac:
+        box = st.status("자동완성 키워드를 모으는 중…", expanded=False)
+        with ThreadPoolExecutor(max_workers=5) as ex:
+            for s, extra in zip(seeds, ex.map(get_autocomplete, seeds)):
+                for k in extra:
+                    origin.setdefault(k, s)
+                box.write(f"{s} → {len(extra)}개")
+        box.update(label=f"자동완성 포함 후보 {len(origin)}개", state="complete")
+
+    targets = list(origin)[:int(max_kw)]
+    if len(origin) > max_kw:
+        st.info(f"후보 {len(origin)}개 중 앞에서 {max_kw}개만 분석합니다.")
+
+    st.write("검색량을 가져오는 중…")
+    bar = st.progress(0.0)
+    volumes, failed = fetch_volumes(targets, progress=bar.progress)
+    bar.empty()
+    if failed:
+        st.warning(f"검색량 조회 {failed}건이 실패했습니다. 잠시 후 다시 돌리면 채워집니다.")
+
+    st.write("블로그 발행량을 가져오는 중…")
+    bar2 = st.progress(0.0)
+    counts = {}
+    with ThreadPoolExecutor(max_workers=10) as ex:
+        for i, (kw, cnt) in enumerate(zip(targets, ex.map(get_blog_count, targets))):
+            counts[kw] = cnt
+            bar2.progress((i + 1) / len(targets))
+    bar2.empty()
+
+    rows = []
+    for kw in targets:
+        vol = volumes.get(kw.replace(" ", ""), 0)
+        blog = counts.get(kw, 0)
+        ratio = round(blog / vol, 2) if vol else 9999
+        rows.append({
+            "키워드": kw,
+            "총검색량": vol,
+            "블로그수": blog,
+            "경쟁률": ratio,
+            "등급": grade(ratio, vol),
+            "구분": "입력" if kw in seeds else "자동완성",
+            "씨앗키워드": origin.get(kw, ""),
+        })
+
+    df = pd.DataFrame(rows)
+    df = df[(df["총검색량"] >= min_vol) | (df["구분"] == "입력")]
+    df = df.sort_values(["경쟁률", "총검색량"], ascending=[True, False])
+
+    if pin_first and seeds:           # 단일 모드: 입력한 키워드를 맨 위로
+        head = df[df["키워드"] == seeds[0]]
+        tail = df[df["키워드"] != seeds[0]]
+        df = pd.concat([head, tail])
+
+    return df.reset_index(drop=True)
+
+
+# ==========================================
+# 4. 화면
+# ==========================================
 st.set_page_config(page_title="네이버 키워드 분석기", layout="wide")
-st.title("🔍 네이버 키워드 경쟁도 분석 도구")
+st.title("네이버 키워드 경쟁도 분석")
 
-seed = st.text_input("분석할 키워드를 입력하세요", placeholder="예: 무선 이어폰")
+mode = st.radio(
+    "분석 방식",
+    ["키워드 하나로 넓히기", "여러 키워드 한번에"],
+    horizontal=True,
+    captions=["키워드 하나를 넣고 자동완성으로 관련어까지 살펴봅니다",
+              "포토캡션 툴에서 뽑은 후보 목록을 그대로 붙여넣습니다"],
+)
 
-if st.button("분석 시작"):
-    if seed:
-        with st.spinner('데이터 수집 및 분석 중...'):
-            # 1. 기초 키워드 확보
-            st.info("[1/3] 네이버 자동완성 키워드 추출 중...")
-            ac_pool = get_naver_autocomplete_keywords(seed)
-            target_list = list(set([seed] + ac_pool))
-            st.write(f"✅ 분석 대상: {len(target_list)}개 확보")
+col_in, col_opt = st.columns([3, 1])
+single = mode.startswith("키워드 하나")
 
-            # 2. 검색량 조회
-            st.info("[2/3] 키워드별 검색량 조회 중...")
-            naver_stats = fetch_extended_naver_stats(target_list)
-            
-            # 3. 경쟁도 분석 (병렬 처리)
-            st.info("[3/3] 블로그 발행량 및 경쟁도 병렬 분석 중...")
-            final_results = []
-            
-            def process_keyword(kw):
-                vol = naver_stats.get(kw.replace(" ", ""), 5)
-                if vol == 0: vol = 5
-                blog_cnt = get_blog_count(kw)
-                ratio = round(blog_cnt / vol, 2)
-                return [kw, vol, blog_cnt, ratio]
-
-            with ThreadPoolExecutor(max_workers=10) as executor:
-                futures = {executor.submit(process_keyword, kw): kw for kw in target_list}
-                for future in as_completed(futures):
-                    final_results.append(future.result())
-
-            # 4. 결과 정리 및 출력
-            df = pd.DataFrame(final_results, columns=['키워드', '총검색량', '블로그수', '경쟁률'])
-            main_row = df[df['키워드'] == seed]
-            other_rows = df[df['키워드'] != seed].sort_values(by=['경쟁률', '총검색량'], ascending=[True, False])
-            display_df = pd.concat([main_row, other_rows])
-
-            st.success(f"🏆 '{seed}' 분석 완료!")
-            st.dataframe(display_df, use_container_width=True)
-            
-            # 5. CSV 다운로드 버튼 추가
-            csv = display_df.to_csv(index=False, encoding='utf-8-sig').encode('utf-8-sig')
-            st.download_button(
-                label="분석 결과 CSV 다운로드",
-                data=csv,
-                file_name=f"analysis_{seed}.csv",
-                mime="text/csv",
-            )
+with col_in:
+    if single:
+        text = st.text_input("분석할 키워드", placeholder="예: 수지구청 카페")
     else:
+        text = st.text_area(
+            "분석할 키워드 목록",
+            height=220,
+            placeholder="수지구청 카페\n수지 조용한 카페\n풍덕천동 디저트\n용인 빈티지 카페\n\n한 줄에 하나씩. 쉼표나 번호가 섞여 있어도 됩니다.",
+        )
+
+with col_opt:
+    use_ac = st.checkbox("자동완성으로 넓히기", value=single,
+                         help="키워드마다 네이버 자동완성어를 함께 가져옵니다")
+    min_vol = st.number_input("최소 검색량", value=100, step=50, min_value=0)
+    max_kw = st.number_input("최대 분석 개수", value=300, step=50, min_value=10)
+
+if st.button("분석 시작", type="primary"):
+    seeds = parse_seeds(text)
+    if not seeds:
         st.warning("키워드를 입력해 주세요.")
+    elif single and len(seeds) > 1:
+        st.warning("이 모드는 키워드 하나만 받습니다. 여러 개를 보시려면 위에서 방식을 바꿔 주세요.")
+    else:
+        if not single:
+            st.write(f"입력한 키워드 **{len(seeds)}개**")
+        with st.spinner("분석 중…"):
+            df = run_analysis(seeds, use_ac, min_vol, max_kw, pin_first=single)
+        st.session_state["result"] = df
+        st.session_state["label"] = seeds[0]
 
+# --- 결과 (다운로드를 눌러도 사라지지 않도록 따로 그립니다) ---
+if "result" in st.session_state:
+    df = st.session_state["result"]
+    st.success(f"분석 완료 · {len(df)}개")
 
+    c1, c2, c3 = st.columns(3)
+    c1.metric("황금 키워드", int((df["등급"] == "황금").sum()))
+    c2.metric("좋음", int((df["등급"] == "좋음").sum()))
+    c3.metric("평균 검색량", f"{int(df['총검색량'].mean()):,}" if len(df) else "0")
+
+    st.dataframe(df, use_container_width=True, height=520)
+
+    st.download_button(
+        "분석 결과 CSV 다운로드",
+        df.to_csv(index=False).encode("utf-8-sig"),
+        file_name=f"keywords_{st.session_state['label']}_{int(time.time())}.csv",
+        mime="text/csv",
+        type="primary",
+    )
+    st.caption("이 CSV를 포토캡션 툴 창에 끌어다 놓으면 키워드가 자동으로 채워집니다.")
