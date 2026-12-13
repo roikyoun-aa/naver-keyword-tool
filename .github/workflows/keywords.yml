@@ -65,7 +65,7 @@ jobs:
           IN_VISITORS: ${{ inputs.visitors }}
           IN_REQUIRED: ${{ inputs.required_keywords }}
         run: |
-          python scripts/analyze.py \
+          python analyze.py \
             --per-seed "${IN_PER_SEED:-40}" \
             --min-vol "${IN_MIN_VOL:-100}" \
             --visitors "${IN_VISITORS:-200}" \
