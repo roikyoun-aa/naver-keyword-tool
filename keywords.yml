@@ -1,0 +1,85 @@
+name: 키워드 분석
+
+on:
+  # 깃허브 화면에서 키워드를 넣고 직접 돌릴 때
+  workflow_dispatch:
+    inputs:
+      keyword:
+        description: "씨앗 키워드 (쉼표로 여러 개). 여기서 연관어를 발굴합니다"
+        required: true
+        default: "대치동 미용실"
+      required_keywords:
+        description: "업체 지정 키워드 (쉼표로 구분). 무조건 글에 들어갑니다"
+        required: false
+        default: ""
+      per_seed:
+        description: "키워드당 연관어"
+        required: false
+        default: "40"
+      min_vol:
+        description: "최소 검색량"
+        required: false
+        default: "100"
+      visitors:
+        description: "내 블로그 하루 방문자수 (기준이 여기에 맞춰집니다)"
+        required: false
+        default: "200"
+
+  # keywords.txt 를 고쳐서 올리면 알아서 돌아갑니다
+  push:
+    paths:
+      - "keywords.txt"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: keyword-analysis
+  cancel-in-progress: false
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 의존성 설치
+        run: pip install requests
+
+      - name: 분석
+        env:
+          AD_CUSTOMER_ID: ${{ secrets.AD_CUSTOMER_ID }}
+          AD_ACCESS_LICENSE: ${{ secrets.AD_ACCESS_LICENSE }}
+          AD_SECRET_KEY: ${{ secrets.AD_SECRET_KEY }}
+          SEARCH_CLIENT_ID: ${{ secrets.SEARCH_CLIENT_ID }}
+          SEARCH_CLIENT_SECRET: ${{ secrets.SEARCH_CLIENT_SECRET }}
+          # 입력값은 환경변수로만 넘깁니다. run 안에 ${{ }} 로 바로 넣으면
+          # 키워드에 적은 글자가 셸 명령으로 실행될 수 있습니다.
+          IN_KEYWORD: ${{ inputs.keyword }}
+          IN_PER_SEED: ${{ inputs.per_seed }}
+          IN_MIN_VOL: ${{ inputs.min_vol }}
+          IN_VISITORS: ${{ inputs.visitors }}
+          IN_REQUIRED: ${{ inputs.required_keywords }}
+        run: |
+          python scripts/analyze.py \
+            --per-seed "${IN_PER_SEED:-40}" \
+            --min-vol "${IN_MIN_VOL:-100}" \
+            --visitors "${IN_VISITORS:-200}" \
+            --required "${IN_REQUIRED:-}" \
+            ${IN_KEYWORD:+"$IN_KEYWORD"}
+
+      - name: 결과 올리기
+        run: |
+          git config user.name "keyword-bot"
+          git config user.email "keyword-bot@users.noreply.github.com"
+          git add results/
+          if git diff --staged --quiet; then
+            echo "바뀐 내용 없음"
+          else
+            git commit -m "키워드 분석 결과 $(date -u -d '+9 hours' '+%Y-%m-%d %H:%M KST')"
+            git push
+          fi
