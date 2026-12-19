@@ -368,10 +368,13 @@ def parse_input(text):
         elif s.startswith("+"):
             bucket, s = "직접", s[1:].strip()
 
-        s = BULLET_RE.sub("", s)
-        s = " ".join(s.split()).strip()
-        if s and s not in out[bucket]:
-            out[bucket].append(s)
+        # 한 줄에 쉼표로 여러 개를 적을 수 있습니다.
+        # Run workflow 입력 칸이 "쉼표로 구분"이라고 안내하니 여기서도 받아야 합니다.
+        for piece in s.split(","):
+            piece = BULLET_RE.sub("", piece.strip())
+            piece = " ".join(piece.split()).strip()
+            if piece and piece not in out[bucket]:
+                out[bucket].append(piece)
     return out
 
 
@@ -591,11 +594,24 @@ def main():
         log("저장소 Settings > Secrets and variables > Actions 에 넣어 주세요.")
         sys.exit(1)
 
-    text = "\n".join(args.keyword).strip()
-    if os.path.exists(args.file):
-        text = (open(args.file, encoding="utf-8").read() + "\n" + text).strip()
-    if args.required:
-        text = "[업체]\n" + args.required.replace(",", "\n") + "\n[씨앗]\n" + text
+    # Run workflow 에서 직접 넣은 값이 있으면 keywords.txt 는 보지 않습니다.
+    # 둘을 합치면 파일에 남아 있던 예전 키워드가 따라 들어옵니다.
+    typed = "\n".join(args.keyword).strip()
+    required = args.required.strip()
+    if typed or required:
+        parts = []
+        if required:
+            parts.append("[업체]\n" + required)
+        if typed:
+            parts.append("[씨앗]\n" + typed)
+        text = "\n".join(parts)
+        source = "Run workflow 입력"
+    elif os.path.exists(args.file):
+        text = open(args.file, encoding="utf-8").read()
+        source = args.file
+    else:
+        text = ""
+        source = "(없음)"
     groups = parse_input(text)
     if not any(groups.values()):
         log("분석할 키워드가 없습니다.")
@@ -603,6 +619,7 @@ def main():
 
     tier, soft, hard = tier_of(args.visitors)
     sources = [s.strip() for s in args.sources.split(",") if s.strip()]
+    log(f"키워드 출처: {source}")
     if groups["업체"]:
         log(f"업체 지정 (무조건 들어감): {', '.join(groups['업체'])}")
     if groups["직접"]:
