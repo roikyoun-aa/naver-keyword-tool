@@ -124,9 +124,13 @@ def get_autocomplete(keyword):
         return []
 
 
+# 연관검색어 영역만 집어냅니다.
+# 예전에는 class 에 keyword 가 들어가면 뭐든 긁었는데,
+# 네이버 쇼핑·광고 영역에도 그런 클래스가 붙어서
+# 싱가폴 식당 글에 "로켓프레시" 같은 게 딸려왔습니다.
 RELATED_PATTERNS = [
     re.compile(r'class="[^"]*(?:lst_related_srch|related_srch)[^"]*"(.*?)</ul>', re.S),
-    re.compile(r'class="[^"]*keyword[^"]*"(.*?)</ul>', re.S),
+    re.compile(r'class="[^"]*related_[a-z_]*keyword[^"]*"(.*?)</ul>', re.S),
 ]
 ITEM_PATTERN = re.compile(r'<a[^>]*>(?:\s*<[^>]+>)*\s*([^<]{2,30})\s*<', re.S)
 
@@ -328,10 +332,36 @@ SECTION_ALIASES = {
     "업체": "업체", "필수": "업체", "지정": "업체", "업체지정": "업체", "협찬": "업체",
     "직접": "직접", "내": "직접", "내키워드": "직접", "본인": "직접",
     "씨앗": "씨앗", "발굴": "씨앗", "탐색": "씨앗",
+    "후보": "후보", "아이디어": "후보", "제안": "후보",
 }
 SECTION_RE = re.compile(r"^\[\s*([^\]]+?)\s*\]$")
 # 목록 기호만 떼어냅니다. 뒤에 공백을 요구해서 "3M 테이프" 같은 건 안 건드립니다.
 BULLET_RE = re.compile(r"^(?:[-•*]|\d+[.)])\s+")
+
+
+def grams(word, n=2):
+    w = word.replace(" ", "")
+    return {w[i:i + n] for i in range(len(w) - n + 1)}
+
+
+def make_relevance_gate(seeds):
+    """
+    발굴된 키워드가 글 주제와 상관있는지 봅니다.
+
+    네이버가 돌려주는 연관검색어·자동완성에는 엉뚱한 게 섞입니다.
+    글자 두 개가 겹치는지로 거릅니다. 싱가폴식당과 로켓프레시는
+    겹치는 두 글자가 없어서 걸러지고, 성심당과 성심당층층크레페는
+    "성심", "심당"이 겹쳐서 통과합니다.
+
+    씨앗·업체·직접·후보 키워드는 이 문을 지나지 않습니다.
+    직접 넣으신 것과 Claude 가 글을 읽고 고른 것은 이미 주제 안이니까요.
+    """
+    pool = set()
+    for s in seeds:
+        pool |= grams(s)
+    if not pool:
+        return lambda w: True, pool
+    return (lambda w: bool(grams(w) & pool)), pool
 
 
 def parse_input(text):
@@ -349,7 +379,7 @@ def parse_input(text):
     구역 표시 없이 쓰면 전부 씨앗입니다. 줄 앞에 ! 를 붙이면 업체,
     + 를 붙이면 직접으로도 넣을 수 있습니다.
     """
-    out = {"업체": [], "직접": [], "씨앗": []}
+    out = {"업체": [], "직접": [], "씨앗": [], "후보": []}
     current = "씨앗"
     for raw in text.splitlines():
         s = raw.strip()
@@ -390,6 +420,11 @@ def run_analysis(groups, sources, per_seed, min_vol, max_total, soft, hard):
         if extra_seed not in seeds:
             seeds.append(extra_seed)
 
+    # 후보는 글을 읽고 고른 키워드라 확장 없이 바로 검색량만 재면 됩니다.
+    # 주제 판단은 이미 끝났으니 관련성 문도 지나지 않습니다.
+    is_ok, gate_pool = make_relevance_gate(seeds + groups["후보"])
+    dropped = []
+
     # 반드시 글에 들어가야 하는 키워드. 숫자로 걸러내지 않습니다.
     fixed_of = {}
     for kw in groups["업체"]:
@@ -411,18 +446,45 @@ def run_analysis(groups, sources, per_seed, min_vol, max_total, soft, hard):
         key = seed.replace(" ", "")
         origin.setdefault(key, seed)
         found.setdefault(key, True)
-        for w in got[:per_seed]:
+        kept = 0
+        for w in got:
+            if kept >= per_seed:
+                break
             k = w.replace(" ", "")
+            if k in found:
+                continue
+            if not is_ok(k):
+                dropped.append(w)
+                continue
             origin.setdefault(k, seed)
-            found.setdefault(k, True)
+            found[k] = True
+            kept += 1
+
+    for w in groups["후보"]:
+        k = w.replace(" ", "")
+        origin.setdefault(k, "후보")
+        found.setdefault(k, True)
+    if groups["후보"]:
+        log(f"  글에서 고른 후보 {len(groups['후보'])}개 추가")
 
     if "광고 연관키워드" in sources:
         _, extra = fetch_volumes(seeds, collect_related=True)
         top = sorted(extra.items(), key=lambda x: -x[1])[:per_seed * len(seeds)]
+        added = 0
         for k, _ in top:
+            if k in found:
+                continue
+            if not is_ok(k):
+                dropped.append(k)
+                continue
             origin.setdefault(k, seeds[0])
-            found.setdefault(k, True)
-        log(f"  광고 연관키워드 {len(top)}개 추가")
+            found[k] = True
+            added += 1
+        log(f"  광고 연관키워드 {added}개 추가")
+
+    if dropped:
+        log(f"  주제와 멀어서 버림 {len(dropped)}개: {', '.join(dropped[:8])}"
+            + (" 외" if len(dropped) > 8 else ""))
 
     targets = list(found)
     log(f"후보 {len(targets)}개 확보. 검색량 조회 중…")
@@ -471,7 +533,8 @@ def run_analysis(groups, sources, per_seed, min_vol, max_total, soft, hard):
             "기대노출": verdict["기대노출"],
             "상위권확률": verdict["상위권확률"],
             "최근6개월": f"{fresh}/{sample}" if sample else "",
-            "구분": tag or ("입력" if kw in seed_keys else "연관"),
+            "구분": tag or ("입력" if kw in seed_keys
+                           else "후보" if origin.get(kw) == "후보" else "연관"),
             "씨앗키워드": origin.get(kw, ""),
         })
 
@@ -581,6 +644,7 @@ def main():
     ap.add_argument("--min-vol", type=int, default=100)
     ap.add_argument("--max-total", type=int, default=150)
     ap.add_argument("--required", default="", help="업체 지정 키워드 (쉼표로 구분)")
+    ap.add_argument("--candidates", default="", help="글에서 고른 후보 키워드 (쉼표로 구분)")
     ap.add_argument("--sources", default="연관검색어,자동완성")
     ap.add_argument("--out", default="results")
     args = ap.parse_args()
@@ -598,12 +662,15 @@ def main():
     # 둘을 합치면 파일에 남아 있던 예전 키워드가 따라 들어옵니다.
     typed = "\n".join(args.keyword).strip()
     required = args.required.strip()
-    if typed or required:
+    cands = args.candidates.strip()
+    if typed or required or cands:
         parts = []
         if required:
             parts.append("[업체]\n" + required)
         if typed:
             parts.append("[씨앗]\n" + typed)
+        if cands:
+            parts.append("[후보]\n" + cands)
         text = "\n".join(parts)
         source = "Run workflow 입력"
     elif os.path.exists(args.file):
@@ -625,6 +692,8 @@ def main():
     if groups["직접"]:
         log(f"직접 지정: {', '.join(groups['직접'])}")
     log(f"씨앗: {', '.join(groups['씨앗']) or '(업체·직접 키워드를 씨앗으로 씁니다)'}")
+    if groups["후보"]:
+        log(f"후보 (글에서 고름): {', '.join(groups['후보'])}")
     log(f"블로그 체급: {tier} (하루 {args.visitors}명) · 경쟁 글 {soft:,}개까지 해볼 만함, {hard:,}개가 한계")
     log("")
 
