@@ -12,6 +12,10 @@ on:
         description: "업체 지정 키워드 (쉼표로 구분). 무조건 글에 들어갑니다"
         required: false
         default: ""
+      candidates:
+        description: "후보 키워드 (쉼표로 구분). 글을 읽고 고른 것. 검색량만 재고 확장은 안 합니다"
+        required: false
+        default: ""
       per_seed:
         description: "키워드당 연관어"
         required: false
@@ -64,12 +68,14 @@ jobs:
           IN_MIN_VOL: ${{ inputs.min_vol }}
           IN_VISITORS: ${{ inputs.visitors }}
           IN_REQUIRED: ${{ inputs.required_keywords }}
+          IN_CANDIDATES: ${{ inputs.candidates }}
         run: |
           python analyze.py \
             --per-seed "${IN_PER_SEED:-40}" \
             --min-vol "${IN_MIN_VOL:-100}" \
             --visitors "${IN_VISITORS:-200}" \
             --required "${IN_REQUIRED:-}" \
+            --candidates "${IN_CANDIDATES:-}" \
             ${IN_KEYWORD:+"$IN_KEYWORD"}
 
       - name: 결과 올리기
